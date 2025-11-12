@@ -1,0 +1,104 @@
+import os
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+from pathlib import Path
+import joblib
+from sklearn.experimental import enable_hist_gradient_boosting  # noqa
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+
+# ======================
+# Paths
+# ======================
+base_dir = Path(r"C:\Projects\Python\AQI Forecast")
+data_file = base_dir / "Dashboard\Dashboard CSV\combined_data.csv"
+model_file = base_dir / "Backend\Models\model_hgbm.pkl"
+output_file = base_dir / "Dashboard\outputs\forecast_hgbm.csv"
+
+# ======================
+# Load Data
+# ======================
+df_all = pd.read_csv(data_file)
+df_all["Date"] = pd.to_datetime(df_all["Date"], errors="coerce")
+
+features = [c for c in df_all.columns if c not in ["City", "AQI Value", "AQI Category", "Prominent Pollutant", "Stations", "Date"]]
+target = "AQI Value"
+
+# ======================
+# Train/Test Split
+# ======================
+train_df = df_all[df_all["Date"] < df_all["Date"].max() - pd.Timedelta(days=14)]
+test_df = df_all[df_all["Date"] >= df_all["Date"].max() - pd.Timedelta(days=14)]
+
+X_train, y_train = train_df[features], train_df[target]
+X_test, y_test = test_df[features], test_df[target]
+
+imputer = SimpleImputer(strategy="mean")
+X_train = imputer.fit_transform(X_train)
+X_test = imputer.transform(X_test)
+
+# ======================
+# Train / Load Model
+# ======================
+if model_file.exists():
+    model = joblib.load(model_file)
+    print("ℹ️ Using existing HGBM model")
+else:
+    model = HistGradientBoostingRegressor(random_state=42)
+    model.fit(X_train, y_train)
+    joblib.dump(model, model_file)
+    print("✅ HGBM model trained and saved")
+
+# ======================
+# Validation
+# ======================
+val_pred = model.predict(X_test)
+print(f"📊 Validation MAE: {mean_absolute_error(y_test, val_pred):.2f}")
+print(f"📊 Validation RMSE: {mean_squared_error(y_test, val_pred, squared=False):.2f}")
+
+# ======================
+# Backcast (Last 30 Days)
+# ======================
+backcast_days = 30
+latest_date = df_all["Date"].max()
+recent_df = df_all[df_all["Date"] >= (latest_date - pd.Timedelta(days=backcast_days))].copy()
+
+X_recent = imputer.transform(recent_df[features])
+recent_df["AQI Value"] = model.predict(X_recent)
+
+# ======================
+# Forecast Next 14 Days
+# ======================
+future_dates = [latest_date + timedelta(days=i) for i in range(1, 15)]
+future_df = pd.DataFrame({
+    "City": df_all["City"].unique().repeat(len(future_dates)),
+    "Date": np.tile(future_dates, len(df_all["City"].unique()))
+})
+X_future = np.tile(imputer.transform(df_all[features].iloc[-len(future_dates):]), (len(df_all["City"].unique()), 1))
+future_df["AQI Value"] = model.predict(X_future)
+
+# ======================
+# AQI Category Function
+# ======================
+def categorize_aqi(aqi):
+    if aqi <= 50: return "Good"
+    if aqi <= 100: return "Satisfactory"
+    if aqi <= 200: return "Moderate"
+    if aqi <= 300: return "Poor"
+    if aqi <= 400: return "Very Poor"
+    return "Severe"
+
+recent_df["AQI Category"] = recent_df["AQI Value"].apply(categorize_aqi)
+future_df["AQI Category"] = future_df["AQI Value"].apply(categorize_aqi)
+
+# ======================
+# Combine Backcast + Forecast
+# ======================
+all_forecasts = pd.concat([recent_df, future_df], ignore_index=True)
+all_forecasts = all_forecasts[["City", "AQI Category", "AQI Value", "Prominent Pollutant", "Stations", "Date"]]
+all_forecasts.insert(0, "S.No", all_forecasts.index + 1)
+all_forecasts.to_csv(output_file, index=False)
+
+print(f"✅ Forecast (past {backcast_days} + next 14 days) saved → {output_file}")
